@@ -12,7 +12,7 @@ ZSH_COMP_DIR  ?= $(DATADIR)/zsh/site-functions
 BASH_COMP_DIR ?= $(shell pkg-config --variable=completionsdir bash-completion 2>/dev/null \
                          || echo $(DATADIR)/bash-completion/completions)
 
-.PHONY: all clean install uninstall
+.PHONY: all clean install uninstall test
 
 all: $(TARGET)
 
@@ -35,3 +35,8 @@ uninstall:
 
 clean:
 	rm -f $(TARGET)
+
+test:
+	@set -e; bin=$$(mktemp); trap 'rm -f "$$bin"' EXIT; \
+	$(CC) $(CFLAGS) -UNDEBUG -o "$$bin" tests/detection.c $(LDFLAGS); \
+	"$$bin"
