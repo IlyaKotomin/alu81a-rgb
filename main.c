@@ -8,6 +8,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/hidraw.h>
+#include <sys/ioctl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -132,9 +134,7 @@ static void hsl_to_rgb(double h, double s, double l,
     *b = (uint8_t)round((bf + m) * 255.0);
 }
 
-/* Collect all /dev/hidrawN paths matching VENDOR_ID:PRODUCT_ID, sorted numerically.
- * The keyboard exposes several interfaces with the same VID:PID; only one accepts
- * RGB reports, so we probe each in order until one succeeds. */
+/* Collect all /dev/hidrawN paths matching VENDOR_ID:PRODUCT_ID, sorted numerically. */
 #define MAX_CANDIDATES 16
 
 static int find_all_devices(char paths[][256], int max)
@@ -191,6 +191,117 @@ static int find_all_devices(char paths[][256], int max)
     return count;
 }
 
+/* Accept a dedicated, unnumbered QMK Raw HID application. Reject unsupported
+ * layouts rather than guessing how fields map to our 32-byte transfers. */
+static const char *check_descriptor(const uint8_t *data, size_t len, int verbose)
+{
+    struct globals { unsigned page, size, count; } g = {0}, stack[8];
+    unsigned sp = 0, depth = 0, usage = 0, input = 0, output = 0;
+    int seen_app = 0, have_usage = 0;
+    const char *invalid = "malformed or unsupported HID descriptor";
+
+    for (size_t pos = 0; pos < len; ) {
+        /* A dedicated application must end with its closing collection. */
+        if (seen_app && !depth) return invalid;
+        unsigned prefix = data[pos++];
+        unsigned n = prefix & 3;
+        if (n == 3) n = 4;
+        if (prefix == 0xfe || n > len - pos)
+            return invalid;
+        unsigned value = 0;
+        for (unsigned i = 0; i < n; i++)
+            value |= (unsigned)data[pos++] << (8 * i);
+
+        unsigned tag = prefix & 0xfc;
+        if (!n && tag != 0xc0 && tag != 0xa4 && tag != 0xb4)
+            return invalid;
+        switch (tag) {
+        case 0x04:
+            if (value > 0xffff) return invalid;
+            g.page = value;
+            break;
+        case 0x74: g.size = value; break;
+        case 0x94: g.count = value; break;
+        case 0x84: return "numbered HID reports";
+        case 0xa4:
+            if (n || sp == sizeof(stack) / sizeof(stack[0])) return invalid;
+            stack[sp++] = g;
+            break;
+        case 0xb4:
+            if (n || !sp) return invalid;
+            g = stack[--sp];
+            break;
+        case 0x08: /* A four-byte Usage includes its own usage page. */
+            if (!have_usage)
+                usage = n == 4 ? value : (g.page << 16) | value;
+            have_usage = 1;
+            break;
+        case 0xa0:
+            if (value == 1) {
+                if (!have_usage) return invalid;
+                if (verbose)
+                    printf("  Usage page=0x%04X application=0x%02X\n",
+                           usage >> 16, usage & 0xffff);
+                if (depth || seen_app || usage != 0xff600061u)
+                    return "expected a dedicated QMK Raw HID application";
+                seen_app = 1;
+            } else if (!depth) {
+                return invalid;
+            }
+            depth++;
+            break;
+        case 0xc0:
+            if (n || !depth) return invalid;
+            depth--;
+            break;
+        case 0x80:
+        case 0x90: {
+            unsigned *bits = tag == 0x80 ? &input : &output;
+            if (!depth || !g.size || !g.count) return invalid;
+            if ((value & 1) || g.count > (REPORT_SIZE * 8 - *bits) / g.size)
+                return "constant or oversized report fields";
+            *bits += g.count * g.size;
+            break;
+        }
+        case 0x14: case 0x24: case 0x34: case 0x44: /* logical/physical bounds */
+        case 0x54: case 0x64: /* units */
+        case 0x18: case 0x28: /* usage range */
+            break;
+        default: return invalid;
+        }
+        /* Local state expires after every Main item. */
+        if ((prefix & 0x0c) == 0)
+            have_usage = 0;
+    }
+    if (depth || sp || !seen_app || have_usage) return invalid;
+    if (input != REPORT_SIZE * 8 || output != REPORT_SIZE * 8)
+        return "expected 32-byte input and output reports";
+    return NULL;
+}
+
+static const char *check_interface(int fd, int verbose)
+{
+    struct hidraw_devinfo info;
+    struct hidraw_report_descriptor desc;
+    int size;
+
+    /* Recheck the opened node in case it changed since sysfs enumeration. */
+    if (ioctl(fd, HIDIOCGRAWINFO, &info) < 0)
+        return strerror(errno);
+    if ((uint16_t)info.vendor != VENDOR_ID || (uint16_t)info.product != PRODUCT_ID)
+        return "device VID/PID changed";
+    if (ioctl(fd, HIDIOCGRDESCSIZE, &size) < 0)
+        return strerror(errno);
+    if (size <= 0 || (unsigned)size > sizeof(desc.value))
+        return "invalid descriptor size";
+    desc.size = size;
+    if (ioctl(fd, HIDIOCGRDESC, &desc) < 0)
+        return strerror(errno);
+    if (desc.size != (unsigned)size)
+        return "incomplete descriptor";
+    return check_descriptor(desc.value, desc.size, verbose);
+}
+
 /* Returns 0 on success, errno on failure. */
 static int send_report(int fd, uint8_t report_id,
                        uint8_t mode, uint8_t speed,
@@ -216,8 +327,7 @@ static int send_report(int fd, uint8_t report_id,
 /* The protocol requires sending the same command twice: report 0x07 then 0x08.
  * If no_second_report is non-zero, only the first report (0x07) is sent.
  * delay_ms controls the pause before the second report (default 50ms).
- * Returns 0 on success, EPIPE if this interface rejected it (wrong interface),
- * or another errno for a real error. */
+ * Returns 0 on success, errno on failure. */
 static int send_command(int fd, uint8_t mode, uint8_t speed,
                         uint8_t hue, uint8_t sat, uint8_t brightness,
                         int no_second_report, int delay_ms)
@@ -392,7 +502,7 @@ static void usage(const char *prog)
 "  --delay MS           Delay in ms before the second report (default: 50)\n"
 "  --list-modes         Print all effect modes and exit\n"
 "  --list-colors        Print all named colors and exit\n"
-"  -v, --verbose        Show device path and HID payload\n"
+"  -v, --verbose        Show interface detection and HID payload\n"
 "  -h, --help           Show this help and exit\n"
 "\n"
 "Examples:\n"
@@ -586,12 +696,31 @@ int main(int argc, char *argv[])
     }
 
     for (int i = 0; i < n_cand; i++) {
+        if (flag_verbose && !device_arg)
+            printf("Candidate %s VID=0x%04X PID=0x%04X\n", cand[i], VENDOR_ID, PRODUCT_ID);
         int fd = open(cand[i], O_RDWR);
         if (fd < 0) {
+            if (device_arg) {
+                fprintf(stderr, "Error: cannot open '%s': %s\n", device_arg, strerror(errno));
+                return 1;
+            }
             if (flag_verbose)
                 printf("Skip     %s  (open: %s)\n", cand[i], strerror(errno));
             continue;
         }
+
+        if (!device_arg) {
+            const char *reason = check_interface(fd, flag_verbose);
+            if (reason) {
+                if (flag_verbose)
+                    printf("  Rejected: %s\n", reason);
+                close(fd);
+                continue;
+            }
+        }
+        if (flag_verbose)
+            printf("Selected %s (%s)\n", cand[i],
+                   device_arg ? "--device" : "QMK Raw HID, 32-byte input/output");
 
         int err = send_command(fd, mode_id, speed, hue, sat, brightness,
                                flag_no_second_report, delay_ms);
@@ -599,17 +728,10 @@ int main(int argc, char *argv[])
 
         if (err == 0) {
             if (flag_verbose) {
-                printf("Device   %s\n", cand[i]);
                 printf("Payload  mode=0x%02X speed=0x%02X hue=0x%02X sat=0x%02X bri=%u\n",
                        mode_id, speed, hue, sat, brightness);
             }
             return 0;
-        }
-
-        if (err == EPIPE) {
-            if (flag_verbose)
-                printf("Skip     %s  (wrong interface)\n", cand[i]);
-            continue;
         }
 
         fprintf(stderr, "Error: write to '%s' failed: %s\n", cand[i], strerror(err));
@@ -617,7 +739,7 @@ int main(int argc, char *argv[])
     }
 
     fprintf(stderr,
-            "Error: none of the %d matching hidraw interface(s) accepted the command.\n"
-            "  Try running with -v for details.\n", n_cand);
+            "Error: no accessible compatible Raw HID interface found.\n"
+            "  Check permissions and run with --verbose for details.\n");
     return 1;
 }

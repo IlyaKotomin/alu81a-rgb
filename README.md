@@ -50,15 +50,31 @@ sudo udevadm trigger
 
 ## Permissions
 
-The udev rule gives the `input` group rw access to the keyboard's hidraw node, so you never need `sudo`.
+The utility needs read/write access to the selected hidraw node. The bundled
+udev rule sets mode `0666` on all hidraw nodes matching `342d:e40b`. This
+allows every local user to read keyboard input and write to these interfaces.
+On shared systems, use a more restrictive local rule. If opening a node fails,
+check its permissions with `ls -l /dev/hidraw*` and reload the rules as above.
 
-Add your user to the group:
+## Interface detection
 
-```bash
-sudo usermod -aG input $USER
-# then log out and back in, or:
-newgrp input
-```
+Several interfaces share the keyboard's VID/PID. Automatic detection reads
+their HID report descriptors before writing. It selects a dedicated QMK/VIAL
+Raw HID application (page `0xFF60`, usage `0x61`, unnumbered 32-byte input
+and output reports). A keyboard LED interface can accept writes and flash
+Caps Lock without changing the backlight.
+
+Run `alu81a-rgb --color yellow --mode solid -b 100 --verbose` to see candidate
+paths, application usages, rejection reasons and the selected interface.
+This command changes the lighting. If no compatible interface is accessible,
+the command exits with an error without sending RGB reports.
+
+The descriptor was verified on Terra Nova VIAL firmware. Other factory or
+Nostra layouts are unconfirmed. Use `--device /dev/hidrawN` only with a
+known working control path. It bypasses descriptor and VID/PID checks, and
+node numbers can change after reconnecting.
+
+Run `make test` for hardware-free detection tests.
 
 ## Usage
 
@@ -96,7 +112,7 @@ Run `alu81a-rgb --list-modes` to see all 45 modes.
 --delay MS             Delay in ms before the second report (default: 50)
 --list-modes           Print all effect modes and exit
 --list-colors          Print all named colors and exit
--v, --verbose          Show device path and HID payload
+-v, --verbose          Show interface detection and HID payload
 -h, --help             Show help and exit
 ```
 
